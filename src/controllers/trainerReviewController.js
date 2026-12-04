@@ -65,6 +65,43 @@ const getTrainerReviews = async (req, res) => {
   }
 };
 
+const getTrainerReviewStatus = async (req, res) => {
+  try {
+    const trainerId = parseTrainerId(req.params.trainerId);
+    if (trainerId === null) {
+      return res.status(400).json({
+        success: false,
+        message: 'A valid trainer id is required'
+      });
+    }
+
+    if (!req.user || !req.user._id) {
+      return res.status(401).json({
+        success: false,
+        message: 'Please sign in to check your review status'
+      });
+    }
+
+    const existingReview = await TrainerReview.exists({
+      trainerId,
+      userId: req.user._id.toString()
+    });
+
+    return res.json({
+      success: true,
+      data: {
+        trainer_id: trainerId,
+        has_reviewed: Boolean(existingReview)
+      }
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message || 'Could not check your review status'
+    });
+  }
+};
+
 const submitTrainerReview = async (req, res) => {
   try {
     const trainerId = parseTrainerId(req.params.trainerId);
@@ -94,36 +131,43 @@ const submitTrainerReview = async (req, res) => {
     const userName =
       String(req.user.name ?? req.body.user_name ?? '').trim() || 'Customer';
     const userPhone = String(req.user.phone ?? req.body.user_phone ?? '').trim();
+    const userId = req.user._id.toString();
+    const existingReview = await TrainerReview.exists({ trainerId, userId });
 
-    await TrainerReview.findOneAndUpdate(
-      { trainerId, userId: req.user._id.toString() },
-      {
-        $set: {
-          rating,
-          review,
-          userName,
-          userPhone
-        }
-      },
-      {
-        new: true,
-        upsert: true,
-        runValidators: true,
-        setDefaultsOnInsert: true
-      }
-    );
+    if (existingReview) {
+      return res.status(409).json({
+        success: false,
+        message: 'You have already reviewed this trainer'
+      });
+    }
+
+    await TrainerReview.create({
+      trainerId,
+      userId,
+      rating,
+      review,
+      userName,
+      userPhone
+    });
 
     const reviews = await TrainerReview.find({ trainerId })
       .sort({ updatedAt: -1 })
       .limit(200)
       .lean();
 
-    return res.json({
+    return res.status(201).json({
       success: true,
       message: 'Review submitted successfully',
       data: buildSummary(trainerId, reviews)
     });
   } catch (error) {
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: 'You have already reviewed this trainer'
+      });
+    }
+
     return res.status(500).json({
       success: false,
       message: error.message || 'Could not submit your review'
@@ -134,5 +178,6 @@ const submitTrainerReview = async (req, res) => {
 module.exports = {
   buildSummary,
   getTrainerReviews,
+  getTrainerReviewStatus,
   submitTrainerReview
 };
