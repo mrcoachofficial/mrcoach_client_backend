@@ -180,7 +180,7 @@ test('admin event endpoints require authentication and admin role while public e
   }
 });
 
-test('admin events query includes all statuses and only the signed-in admin', async () => {
+test('admin events query includes owned and legacy events for the signed-in admin', async () => {
   const originalFind = Event.find;
   let filter;
   let responseBody;
@@ -198,7 +198,13 @@ test('admin events query includes all statuses and only the signed-in admin', as
       { user: { _id: 'admin-id' } },
       { json: body => { responseBody = body; } }
     );
-    assert.deepEqual(filter, { createdBy: 'admin-id' });
+    assert.deepEqual(filter, {
+      $or: [
+        { createdBy: 'admin-id' },
+        { createdBy: { $exists: false } },
+        { createdBy: null }
+      ]
+    });
     assert.equal(responseBody[0].status, 'completed');
   } finally {
     Event.find = originalFind;

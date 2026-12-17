@@ -870,3 +870,53 @@ exports.adminDeleteChallenge = async (req, res) => {
     res.status(500).json({ message: error.message });
   }
 };
+
+// @desc    Get community challenges leaderboard ranked by highest number of completed challenges
+// @route   GET /api/rewards/challenges/leaderboard
+// @access  Private / Admin
+exports.getChallengesLeaderboard = async (req, res, next) => {
+  try {
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
+    const rows = await UserChallengeProgress.aggregate([
+      { $match: { status: { $in: ['completed', 'claimed'] } } },
+      {
+        $group: {
+          _id: '$userId',
+          completions: { $sum: 1 },
+          lastCompletedAt: { $max: '$completedAt' },
+        },
+      },
+      { $sort: { completions: -1, lastCompletedAt: 1 } },
+      { $limit: limit },
+      {
+        $lookup: {
+          from: 'users',
+          localField: '_id',
+          foreignField: '_id',
+          as: 'user',
+        },
+      },
+      { $unwind: { path: '$user', preserveNullAndEmptyArrays: true } },
+      {
+        $project: {
+          _id: 0,
+          userId: '$_id',
+          name: { $ifNull: ['$user.name', 'Customer'] },
+          email: { $ifNull: ['$user.email', ''] },
+          profileImage: { $ifNull: ['$user.profileImage', ''] },
+          completions: 1,
+          lastCompletedAt: 1,
+        },
+      },
+    ]);
+
+    const leaderboard = rows.map((row, idx) => ({
+      rank: idx + 1,
+      ...row,
+    }));
+
+    res.status(200).json({ success: true, count: leaderboard.length, data: leaderboard });
+  } catch (err) {
+    next(err);
+  }
+};

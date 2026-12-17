@@ -23,6 +23,80 @@ const isEventFull = (participantsCount, maxParticipants) =>
   maxParticipants > 0 &&
   participantsCount >= maxParticipants;
 
+const ACTIVITY_TYPES = ['walking', 'running', 'cycling'];
+const EVENT_TYPES = ['inPerson', 'virtualRun', 'activityChallenge'];
+const PUBLICATION_STATUSES = ['draft', 'published'];
+
+// Every public event list hides drafts, cancelled events and virtual runs.
+const buildPublicEventFilter = () => ({
+  eventType: { $ne: 'virtualRun' },
+  status: { $ne: 'cancelled' },
+  publicationStatus: { $ne: 'draft' }
+});
+
+const normalizeActivityTypes = value => {
+  if (value == null) return undefined;
+  const source = Array.isArray(value) ? value : [value];
+  const types = source
+    .map(type => String(type).trim().toLowerCase())
+    .filter(type => ACTIVITY_TYPES.includes(type));
+  return types.length > 0 ? [...new Set(types)] : undefined;
+};
+
+const getParticipantCounts = async events => {
+  const eventIds = events
+    .map(event => event._id?.toString())
+    .filter(Boolean);
+  if (eventIds.length === 0) return new Map();
+
+  const counts = await EventBooking.aggregate([
+    {
+      $match: {
+        event_id: { $in: eventIds },
+        payment_status: { $regex: /^PAID$/i }
+      }
+    },
+    {
+      $group: {
+        _id: '$event_id',
+        participants: { $sum: { $ifNull: ['$ticket_quantity', 1] } }
+      }
+    }
+  ]);
+
+  return new Map(counts.map(count => [count._id, count.participants]));
+};
+
+// Normalises an event document for the mobile client. Older records stored
+// `title`/`bannerImage` while newer ones use `name`/`image`, so expose both.
+const toPlainEvent = event =>
+  typeof event?.toObject === 'function' ? event.toObject() : event;
+
+const serializeEvent = (eventDocument, participantsCount = 0) => {
+  const event = toPlainEvent(eventDocument) || {};
+  const mergedParticipants =
+    (event.participants?.length || 0) + participantsCount;
+  return {
+    ...event,
+    id: event._id?.toString(),
+    name: event.name || event.title || '',
+    title: event.title || event.name || '',
+    startDateTime: event.startDateTime || event.startDate,
+    locationName: event.locationName || event.location || '',
+    location: event.locationName || event.location || '',
+    image: event.image || event.bannerImage || '',
+    bannerImage: event.bannerImage || event.image || '',
+    targetDistance: event.targetDistance ?? event.targetDistanceKm,
+    targetDistanceKm: event.targetDistanceKm ?? event.targetDistance,
+    rules: event.rules || event.participationRules || '',
+    rewards: event.rewards || event.winnerRewards || '',
+    activityStartDate: event.startDate,
+    activityEndDate: event.endDate,
+    participantsCount: mergedParticipants,
+    isFull: isEventFull(mergedParticipants, event.maxParticipants)
+  };
+};
+
 const buildEventLeaderboard = (participants, targetDistance) =>
   [...participants]
     .filter(
@@ -50,54 +124,28 @@ const getEvents = async (req, res) => {
       });
     }
 
-    const query = buildFilterQuery(req);
-    query.status = status;
-    query.publicationStatus = 'published';
+    // Classify by date so the result matches /upcoming and /completed, then
+    // narrow to the requested status when it is explicit.
+    const isUpcoming = status !== 'completed';
+    const query = buildFilterQuery(req, isUpcoming);
+    if (status === 'active') {
+      const now = new Date();
+      query.startDate = { ...(query.startDate || {}), $lte: now };
+      query.endDate = { $gt: now };
+    }
     const events = await Event.find(query)
       .populate('participants.userId', 'name profileImage')
       .sort({ startDate: status === 'completed' ? -1 : 1 })
       .lean();
-    const eventIds = events.map(event => event._id.toString());
-    const participantCounts = await EventBooking.aggregate([
-      {
-        $match: {
-          event_id: { $in: eventIds },
-          payment_status: { $regex: /^PAID$/i }
-        }
-      },
-      {
-        $group: {
-          _id: '$event_id',
-          participants: { $sum: { $ifNull: ['$ticket_quantity', 1] } }
-        }
-      }
-    ]);
-    const countByEventId = new Map(
-      participantCounts.map(count => [count._id, count.participants])
-    );
+    const countByEventId = await getParticipantCounts(events);
 
     res.json(
-      events.map(event => {
-        const participantsCount =
-          (event.participants?.length || 0) +
-          (countByEventId.get(event._id.toString()) || 0);
-        return {
-          ...event,
-          name: event.name || event.title,
-          startDate: event.startDate,
-          endDate: event.endDate,
-          startDateTime: event.startDateTime || event.startDate,
-          locationName: event.locationName || event.location || '',
-          location: event.locationName || event.location || '',
-          image: event.image || event.bannerImage || '',
-          bannerImage: event.bannerImage || event.image || '',
-          targetDistance: event.targetDistance ?? event.targetDistanceKm,
-          rules: event.rules || event.participationRules,
-          rewards: event.rewards || event.winnerRewards,
-          participantsCount,
-          isFull: isEventFull(participantsCount, event.maxParticipants)
-        };
-      })
+      events.map(event =>
+        serializeEvent(
+          event,
+          countByEventId.get(event._id.toString()) || 0
+        )
+      )
     );
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -106,10 +154,7 @@ const getEvents = async (req, res) => {
 
 // Helper to construct filter query based on user options
 const buildFilterQuery = (req, isUpcoming) => {
-  const query = {
-    eventType: { $ne: 'virtualRun' },
-    status: { $ne: 'cancelled' }
-  };
+  const query = buildPublicEventFilter();
   const now = new Date();
 
   // 1. Classification: Upcoming vs Completed based on current datetime vs endDate
@@ -167,8 +212,16 @@ const buildFilterQuery = (req, isUpcoming) => {
 const getUpcomingEvents = async (req, res) => {
   try {
     const query = buildFilterQuery(req, true);
-    const events = await Event.find(query).sort({ startDate: 1 }); // nearest start first
-    res.json(events);
+    const events = await Event.find(query)
+      .populate('participants.userId', 'name profileImage')
+      .sort({ startDate: 1 }) // nearest start first
+      .lean();
+    const countByEventId = await getParticipantCounts(events);
+    res.json(
+      events.map(event =>
+        serializeEvent(event, countByEventId.get(event._id.toString()) || 0)
+      )
+    );
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -180,8 +233,16 @@ const getUpcomingEvents = async (req, res) => {
 const getCompletedEvents = async (req, res) => {
   try {
     const query = buildFilterQuery(req, false);
-    const events = await Event.find(query).sort({ endDate: -1 }); // most recently completed first
-    res.json(events);
+    const events = await Event.find(query)
+      .populate('participants.userId', 'name profileImage')
+      .sort({ endDate: -1 }) // most recently completed first
+      .lean();
+    const countByEventId = await getParticipantCounts(events);
+    res.json(
+      events.map(event =>
+        serializeEvent(event, countByEventId.get(event._id.toString()) || 0)
+      )
+    );
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -189,10 +250,18 @@ const getCompletedEvents = async (req, res) => {
 
 const getAdminEvents = async (req, res) => {
   try {
-    const events = await Event.find({ createdBy: req.user._id })
+    // Events created before ownership was tracked have no `createdBy`, so keep
+    // them visible instead of hiding the admin's existing event history.
+    const events = await Event.find({
+      $or: [
+        { createdBy: req.user._id },
+        { createdBy: { $exists: false } },
+        { createdBy: null }
+      ]
+    })
       .sort({ createdAt: -1 })
       .lean();
-    return res.json(events);
+    return res.json(events.map(event => serializeEvent(event)));
   } catch (error) {
     return res.status(500).json({ message: error.message });
   }
@@ -247,7 +316,18 @@ const createEvent = async (req, res) => {
       location,
       price,
       category,
-      websiteUrl
+      websiteUrl,
+      eventType,
+      allowedActivityTypes,
+      minDurationMinutes,
+      minDistanceKm,
+      progressMetric,
+      requiredActivityCount,
+      requiredQualifyingDays,
+      requiredQualifyingSessions,
+      rewardCoins,
+      badgeName,
+      publicationStatus
     } = req.body;
     const eventName = String(name || title || '').trim();
     if (!eventName || !startDate || !endDate) {
@@ -264,7 +344,16 @@ const createEvent = async (req, res) => {
       });
     }
 
-    const parsedTargetDistance = Number(targetDistance ?? req.body.targetDistanceKm ?? 5);
+    const resolvedEventType = eventType || 'inPerson';
+    if (!EVENT_TYPES.includes(resolvedEventType)) {
+      return res.status(400).json({
+        message: `eventType must be one of ${EVENT_TYPES.join(', ')}.`
+      });
+    }
+
+    const parsedTargetDistance = Number(
+      targetDistance ?? req.body.targetDistanceKm ?? 5
+    );
     if (!Number.isFinite(parsedTargetDistance) || parsedTargetDistance <= 0) {
       return res.status(400).json({
         message: 'targetDistance must be a positive number.'
@@ -277,6 +366,19 @@ const createEvent = async (req, res) => {
         message: 'Status must be upcoming, active, or completed.'
       });
     }
+
+    const resolvedPublicationStatus = publicationStatus || 'published';
+    if (!PUBLICATION_STATUSES.includes(resolvedPublicationStatus)) {
+      return res.status(400).json({
+        message: 'publicationStatus must be draft or published.'
+      });
+    }
+
+    const activityCount = Number(
+      requiredActivityCount ??
+        requiredQualifyingDays ??
+        requiredQualifyingSessions
+    );
     const eventSlug =
       slug ||
       `${eventName
@@ -289,7 +391,7 @@ const createEvent = async (req, res) => {
       title: eventName,
       description: description || '',
       slug: eventSlug,
-      image,
+      image: image || bannerImage || '',
       bannerImage: bannerImage || image || '',
       sport: sport || '',
       format: format || '',
@@ -315,6 +417,32 @@ const createEvent = async (req, res) => {
       rewards: rewards || '',
       winnerRewards: rewards || '',
       status: eventStatus,
+      publicationStatus: resolvedPublicationStatus,
+      eventType: resolvedEventType,
+      allowedActivityTypes: normalizeActivityTypes(allowedActivityTypes),
+      minDurationMinutes:
+        minDurationMinutes == null || minDurationMinutes === ''
+          ? undefined
+          : Number(minDurationMinutes),
+      minDistanceKm:
+        minDistanceKm == null || minDistanceKm === ''
+          ? undefined
+          : Number(minDistanceKm),
+      progressMetric:
+        progressMetric === 'days' || progressMetric === 'sessions'
+          ? progressMetric
+          : resolvedEventType === 'activityChallenge'
+          ? 'days'
+          : undefined,
+      requiredActivityCount:
+        Number.isFinite(activityCount) && activityCount > 0
+          ? activityCount
+          : undefined,
+      rewardCoins:
+        rewardCoins == null || rewardCoins === ''
+          ? 0
+          : Number(rewardCoins),
+      badgeName: badgeName || '',
       createdBy: req.user._id,
       location: location || locationName || '',
       price: price ? parseFloat(price) : 0,
@@ -323,7 +451,7 @@ const createEvent = async (req, res) => {
     });
 
     const createdEvent = await event.save();
-    res.status(201).json(createdEvent);
+    res.status(201).json(serializeEvent(createdEvent));
   } catch (error) {
     const statusCode = error.name === 'ValidationError' ? 400 : 500;
     res.status(statusCode).json({ message: error.message });
@@ -349,7 +477,7 @@ const joinEvent = async (req, res) => {
       {
         _id: req.params.id,
         status: { $ne: 'completed' },
-        publicationStatus: 'published',
+        publicationStatus: { $ne: 'draft' },
         endDate: { $gt: now },
         'participants.userId': { $ne: req.user._id }
       },
@@ -609,13 +737,61 @@ const updateEvent = async (req, res) => {
         }
         event.status = req.body.status;
       }
-      event.location = req.body.location || event.location;
+      event.location = req.body.location || req.body.locationName || event.location;
       if (req.body.price !== undefined) event.price = parseFloat(req.body.price);
       event.category = req.body.category || event.category;
       event.websiteUrl = req.body.websiteUrl || event.websiteUrl;
 
+      if (req.body.eventType !== undefined) {
+        if (!EVENT_TYPES.includes(req.body.eventType)) {
+          return res.status(400).json({
+            message: `eventType must be one of ${EVENT_TYPES.join(', ')}.`
+          });
+        }
+        event.eventType = req.body.eventType;
+      }
+      if (req.body.publicationStatus !== undefined) {
+        if (!PUBLICATION_STATUSES.includes(req.body.publicationStatus)) {
+          return res.status(400).json({
+            message: 'publicationStatus must be draft or published.'
+          });
+        }
+        event.publicationStatus = req.body.publicationStatus;
+      }
+      if (req.body.allowedActivityTypes !== undefined) {
+        event.allowedActivityTypes = normalizeActivityTypes(
+          req.body.allowedActivityTypes
+        );
+      }
+      for (const field of [
+        'minDurationMinutes',
+        'minDistanceKm',
+        'requiredActivityCount',
+        'rewardCoins'
+      ]) {
+        if (req.body[field] !== undefined) {
+          event[field] =
+            req.body[field] === null || req.body[field] === ''
+              ? undefined
+              : Number(req.body[field]);
+        }
+      }
+      if (req.body.progressMetric !== undefined) {
+        event.progressMetric =
+          req.body.progressMetric === 'days' ||
+          req.body.progressMetric === 'sessions'
+            ? req.body.progressMetric
+            : undefined;
+      }
+      if (req.body.badgeName !== undefined) {
+        event.badgeName = req.body.badgeName;
+      }
+      if (!event.image && event.bannerImage) {
+        event.image = event.bannerImage;
+      }
+
       const updatedEvent = await event.save();
-      res.json(updatedEvent);
+      res.json(serializeEvent(updatedEvent));
     } else {
       res.status(404).json({ message: 'Event not found' });
     }

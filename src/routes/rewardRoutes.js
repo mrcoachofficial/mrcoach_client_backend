@@ -11,6 +11,7 @@ const {
   getUserWallet,
   getCoinTransactions,
   getChallenges,
+  getChallengesLeaderboard,
   updateChallengeProgress,
   cancelChallenge,
   claimChallengeReward,
@@ -37,6 +38,8 @@ router.route('/wallet')
 
 router.route('/transactions')
   .get(protect, getCoinTransactions);
+
+router.get('/challenges/leaderboard', protect, getChallengesLeaderboard);
 
 router.route('/challenges')
   .get(protect, getChallenges);
